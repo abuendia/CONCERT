@@ -55,7 +55,8 @@ COMMON="--prepared_dir ${PREPARED} --model_file ${MODEL} --outdir ${OUT} --n_boo
 if [ "$REGIME" = "unseen" ]; then
     python -u shared_gene_rule.py --concert_ctx_check \
         evaluate_concert_spacseq.py --regime unseen \
-        --benchmark_dir "${PREPARED}/benchmark" --max_src_cells 5000 ${COMMON}
+        --benchmark_dir "${PREPARED}/benchmark" --max_src_cells 5000 ${COMMON} \
+        ${EVAL_UNITS:+--units ${EVAL_UNITS}}   # EVAL_UNITS="Gene@slide ...": score a subset (held-out folds)
 else
     SLIDE="1-${SLURM_ARRAY_TASK_ID:?submit the seen setting with --array=1-5}"
     python -u shared_gene_rule.py --concert_ctx_check \

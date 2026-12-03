@@ -6,7 +6,10 @@ Reads the per-record scores written by evaluation/evaluate.sh for every variant 
     <root>/<regime>/<variant>/eval/<regime>/
         patch/slide_<s>/lfc_scores.json                 (seen  = within-niche)
         unseen_pert/<gene>__slide_<s>/lfc_scores.json   (unseen = cross-slide)
-and pairs each variant with the baseline of the SAME seed on the shared records
+and, for the held-out-gene regime (build_heldout_folds.py), pools the folds
+    <root>/heldout_f<k>/<variant>/eval/heldout/unseen_pert/...
+keeping in each fold only the knockouts that fold held out (pert_map.json "heldout_perts").
+Each variant is paired with the baseline of the SAME seed on the shared records
 (gene, slide, niche). The reported metrics are the benchmark's: LFC Spearman (higher is better)
 and LFC RMSE = `lfc_dist` (lower is better), both macro-averaged per knockout as in the
 manuscript, with a paired Wilcoxon signed-rank test over knockouts.
@@ -39,6 +42,28 @@ def load_records(eval_dir: Path, regime: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def load_regime(root: Path, regime: str) -> dict[str, pd.DataFrame]:
+    """variant name -> records. 'heldout' pools heldout_f*/ and keeps each fold's own genes."""
+    recs: dict[str, list] = {}
+    rdirs = sorted(root.glob("heldout_f*")) if regime == "heldout" else [root / regime]
+    for rdir in rdirs:
+        if not rdir.is_dir():
+            continue
+        for vdir in sorted(d for d in rdir.iterdir() if d.is_dir()):
+            kind = "unseen" if regime == "heldout" else regime
+            df = load_records(vdir / "eval" / regime, kind)
+            if regime == "heldout" and len(df):
+                pm = vdir / "pert_map.json"
+                held = set(json.loads(pm.read_text()).get("heldout_perts", [])) if pm.exists() else set()
+                if not held:
+                    print(f"[heldout] {vdir}: no heldout_perts in pert_map.json -- skipped")
+                    continue
+                df = df[df.gene.isin(held)].assign(fold=rdir.name)
+            if len(df):
+                recs.setdefault(vdir.name, []).append(df)
+    return {v: pd.concat(d, ignore_index=True) for v, d in recs.items()}
+
+
 def split_variant(name: str) -> tuple[str, str]:
     """'esm2__hybrid__none__s42' -> ('esm2__hybrid__none', '42')."""
     stem, _, seed = name.rpartition("__s")
@@ -48,20 +73,22 @@ def split_variant(name: str) -> tuple[str, str]:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", type=Path, required=True)
-    p.add_argument("--regime", choices=["seen", "unseen", "both"], default="both")
+    p.add_argument("--regime", choices=["seen", "unseen", "heldout", "all"], default="all")
+    p.add_argument("--common_genes", action="store_true",
+                   help="score every variant on the knockouts all variants have results for "
+                        "(always on for heldout: variants differ in which genes have a prior)")
     p.add_argument("--out", type=Path, default=None)
     a = p.parse_args()
 
     out_rows = []
-    for regime in (["seen", "unseen"] if a.regime == "both" else [a.regime]):
-        rdir = a.root / regime
-        if not rdir.is_dir():
+    for regime in (["seen", "unseen", "heldout"] if a.regime == "all" else [a.regime]):
+        recs = load_regime(a.root, regime)
+        if not recs:
             continue
-        recs = {}
-        for vdir in sorted(d for d in rdir.iterdir() if d.is_dir()):
-            df = load_records(vdir / "eval" / regime, regime)
-            if len(df):
-                recs[vdir.name] = df
+        if a.common_genes or regime == "heldout":
+            common = set.intersection(*(set(df.gene) for df in recs.values()))
+            recs = {v: df[df.gene.isin(common)] for v, df in recs.items()}
+        rdir = a.root / regime
         bases = {split_variant(v)[1]: df for v, df in recs.items() if v.startswith("baseline")}
         if not bases:
             print(f"[{regime}] no baseline results under {rdir}")

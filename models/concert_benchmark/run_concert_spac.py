@@ -947,8 +947,13 @@ def build_attributes_spac(
     tissue_raw: Optional[np.ndarray] = None,
     unassigned_labels: Optional[frozenset] = None,
     control_labels: Optional[frozenset] = None,
+    extra_labels: Optional[Iterable[str]] = None,
 ) -> Tuple[np.ndarray, dict, np.ndarray, dict]:
     """Generic attribute builder for SPAC-seq / perturbmap .h5ad data.
+
+    extra_labels: real perturbations to keep in the vocabulary even though no training cell
+                  carries them (held-out-gene regime: the code must exist so evaluation can
+                  ask for it; with a pretrained perturbation embedding its prior defines it).
 
     tissue_idx : from `tissue_raw` if provided (e.g. perturbmap tumor/normal/periphery ->
                  codes for tissue-axis disentanglement in LORD); else all zeros
@@ -978,7 +983,7 @@ def build_attributes_spac(
         tissue_dict = {"tissue_0": 0}
 
     non_pert = frozenset(unassigned_labels or ()) | frozenset(control_labels or ())
-    real_perts = sorted(p for p in set(perturb_raw.tolist()) if p not in non_pert)
+    real_perts = sorted((set(perturb_raw.tolist()) | set(extra_labels or ())) - set(non_pert))
     # code 0 reserved for basal/control; real KO genes -> 1..K
     pert_map = {BASAL_PERT_KEY: 0}
     for i, p in enumerate(real_perts, start=1):
@@ -1114,6 +1119,7 @@ def run(cfg: RunConfig, rank: int = 0, world_size: int = 1) -> None:
                 sample_id_all = sample_id_all[keep_excl]
 
     # Holdout unassigned cells (for unseen-cell eval, scenarios 2 & 3)
+    heldout_perts: set = set()   # held-out-gene regime: KO labels absent from training entirely
     if cfg.holdout_unassigned_frac > 0.0:
         rng_ho = np.random.default_rng(cfg.seed if cfg.seed is not None else 0)
         una_idx = np.where(~has_guide)[0]   # unassigned = no guide
@@ -1183,6 +1189,13 @@ def run(cfg: RunConfig, rank: int = 0, world_size: int = 1) -> None:
         w_ko = _want(hv.get("ko", {}))
         m_una = np.fromiter((k in w_una for k in keys), dtype=bool, count=len(keys)) & una_all
         m_ko = np.fromiter((k in w_ko for k in keys), dtype=bool, count=len(keys))
+        # Held-out-gene regime: every cell of these knockouts, on every slide, by label.
+        heldout_perts = set(hv.get("heldout_perts", []))
+        if heldout_perts:
+            m_gene = np.isin(perturb_raw, sorted(heldout_perts))
+            logging.info("[holdout] heldout_perts: %d knockouts, %d cells removed from training "
+                         "on all slides", len(heldout_perts), int(m_gene.sum()))
+            m_ko = m_ko | m_gene
         # sanity: KO coords must land on real KO cells, never on unassigned
         if w_ko:
             leaked = int((m_ko & una_all).sum())
@@ -1257,7 +1270,11 @@ def run(cfg: RunConfig, rank: int = 0, world_size: int = 1) -> None:
     if cfg.data_file.endswith(".h5ad") or multi_paths:
         tissue_idx, tissue_dict, perturb_idx, pert_map = build_attributes_spac(
             perturb_raw, tissue_raw=tissue_raw,
-            unassigned_labels=unassigned_labels, control_labels=control_labels)
+            unassigned_labels=unassigned_labels, control_labels=control_labels,
+            extra_labels=heldout_perts)
+        if heldout_perts:
+            assert not np.isin(perturb_raw, sorted(heldout_perts)).any(), \
+                "held-out knockout cells leaked into training"
     else:
         tissue_idx, tissue_dict, perturb_idx, pert_map = build_attributes(perturb_raw)
 
@@ -1272,6 +1289,7 @@ def run(cfg: RunConfig, rank: int = 0, world_size: int = 1) -> None:
             "control_labels": sorted(control_labels),
             "excluded_labels": sorted(excluded_labels),
             "tissue_dict": {str(k): int(v) for k, v in tissue_dict.items()},
+            "heldout_perts": sorted(heldout_perts),
         }, _fh, indent=2)
     logging.info("Saved pert_map.json (%d perts incl basal slot) -> %s",
                  len(pert_map), outdir / "pert_map.json")
@@ -1288,9 +1306,13 @@ def run(cfg: RunConfig, rank: int = 0, world_size: int = 1) -> None:
             pert_map, cfg.pert_emb_file, control=cfg.pert_emb_control, seed=cfg.seed)
         _module_cfg = dict(mode=cfg.pert_emb_mode, hidden=cfg.pert_emb_hidden,
                            dropout=cfg.pert_emb_dropout, missing=cfg.pert_emb_missing)
+        # Codes with no training cells (held-out genes) are represented by their prior only.
+        _train_mask = np.isin(np.arange(len(_prior)), np.unique(perturb_idx))
         if rank == 0:
-            pe_mod.save_sidecar(outdir, _prior, _has_prior, _module_cfg, _report)
-        pert_emb_kwargs = {"pert_embedding": dict(prior=_prior, has_prior=_has_prior, **_module_cfg)}
+            pe_mod.save_sidecar(outdir, _prior, _has_prior, _module_cfg, _report,
+                                train_mask=_train_mask)
+        pert_emb_kwargs = {"pert_embedding": dict(prior=_prior, has_prior=_has_prior,
+                                                  train_mask=_train_mask, **_module_cfg)}
 
     # Save gene names if available (useful for downstream analysis)
     if gene_names is not None:
@@ -1304,6 +1326,9 @@ def run(cfg: RunConfig, rank: int = 0, world_size: int = 1) -> None:
 
     # Batch one-hot from perturbation codes
     n_batch = int(len(np.unique(perturb_idx)))
+    if heldout_perts:
+        # held-out codes have no cells; size every per-code table by the vocabulary (as eval does)
+        n_batch = max(int(v) for v in pert_map.values()) + 1
     batch = np.eye(n_batch, dtype=np.float32)[perturb_idx]
 
     # Scale spatial & append batch columns for kernel conditioning.

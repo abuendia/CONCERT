@@ -59,6 +59,7 @@ class PretrainedPertEmbedding(nn.Module):
         hidden: int = 256,
         dropout: float = 0.1,
         missing: str = "learned",
+        train_mask: Optional[np.ndarray] = None,
     ) -> None:
         super().__init__()
         if mode not in VALID_MODES:
@@ -76,6 +77,13 @@ class PretrainedPertEmbedding(nn.Module):
         self.mode, self.missing = mode, missing
         self.register_buffer("prior", torch.from_numpy(prior))
         self.register_buffer("has_prior", torch.from_numpy(has_prior))
+        # train_mask[c] = False for codes with no training cells (held-out genes): their free
+        # residual is masked out, so it stays at its zero init (zero gradient, and Adam's weight
+        # decay of a zero parameter is zero) and the code is represented by its prior alone.
+        tm = np.ones(len(has_prior), dtype=bool) if train_mask is None else np.asarray(train_mask, bool)
+        if tm.shape != has_prior.shape:
+            raise ValueError(f"train_mask {tm.shape} vs {has_prior.shape}")
+        self.register_buffer("train_mask", torch.from_numpy(tm))
 
         layers = [nn.LayerNorm(self.in_dim)]
         if hidden and hidden > 0:
@@ -100,7 +108,7 @@ class PretrainedPertEmbedding(nn.Module):
         if self.free is not None:
             f = self.free.weight
             if self.mode == "hybrid":
-                out = out + f
+                out = out + f * self.train_mask.unsqueeze(-1).to(f.dtype)
             else:  # frozen_proj + missing='learned': free vector only where there is no prior
                 out = torch.where(self.has_prior.unsqueeze(-1), out, f)
         return out
@@ -115,7 +123,8 @@ class PretrainedPertEmbedding(nn.Module):
     def extra_repr(self) -> str:
         return (f"n={self.num_embeddings}, in={self.in_dim}, out={self.embedding_dim}, "
                 f"mode={self.mode}, missing={self.missing}, "
-                f"with_prior={int(self.has_prior.sum())}")
+                f"with_prior={int(self.has_prior.sum())}, "
+                f"untrained_codes={int((~self.train_mask).sum())}")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -218,11 +227,14 @@ def align_to_pert_map(
 
 
 def save_sidecar(outdir: Path, prior: np.ndarray, has_prior: np.ndarray, module_cfg: dict,
-                 report: dict) -> None:
+                 report: dict, train_mask: Optional[np.ndarray] = None) -> None:
     outdir = Path(outdir)
     labels = np.asarray(report.get("labels", []), dtype=str)
+    tm = np.ones(len(has_prior), bool) if train_mask is None else np.asarray(train_mask, bool)
     np.savez_compressed(outdir / SIDECAR_NPZ, prior=prior.astype(np.float32),
-                        has_prior=has_prior.astype(bool), labels=labels)
+                        has_prior=has_prior.astype(bool), labels=labels, train_mask=tm)
+    report = {**report, "untrained_codes": [str(labels[i]) for i in np.where(~tm)[0]]
+              if len(labels) == len(tm) else int((~tm).sum())}
     rep = {k: v for k, v in report.items() if k != "labels"}
     (outdir / SIDECAR_JSON).write_text(json.dumps({"module": module_cfg, "report": rep}, indent=2))
     logging.info("[pert_emb] saved %s + %s -> %s", SIDECAR_NPZ, SIDECAR_JSON, outdir)
@@ -239,4 +251,5 @@ def kwargs_from_checkpoint(model_file: str) -> dict:
     cfg = json.loads((d / SIDECAR_JSON).read_text())["module"]
     z = np.load(d / SIDECAR_NPZ, allow_pickle=False)
     logging.info("[pert_emb] checkpoint uses pretrained perturbation embedding: %s", cfg)
-    return {"pert_embedding": dict(prior=z["prior"], has_prior=z["has_prior"], **cfg)}
+    extra = {"train_mask": z["train_mask"]} if "train_mask" in z.files else {}
+    return {"pert_embedding": dict(prior=z["prior"], has_prior=z["has_prior"], **extra, **cfg)}

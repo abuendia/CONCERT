@@ -48,11 +48,33 @@ Training writes `pert_embedding.npz/json` next to `model.pt`. Every evaluation e
 (`eval_spatial_counterfactual.py`, `make_umap.py`, `run_concert_spac.py --stage eval`) reads
 that sidecar to rebuild the same module, so baseline checkpoints load unchanged.
 
-## What the existing benchmark can and cannot show
+## Held-out-gene regime (`heldout`)
 
-In both tasks every evaluated knockout is seen in training (within-niche: on the same slide;
-cross-slide: on the other slides). A free embedding is therefore not handicapped, and a prior can
-only help as a regulariser: for knockouts with small or few clones, and by sharing strength
-between related genes. The case where a gene embedding should matter most is a knockout
-**never seen in training**. That needs a new holdout (mask the KO on every slide) built with
-`05_build_holdout_coords.py`'s format; it is not part of this setup.
+In the within-niche and cross-slide tasks every evaluated knockout is seen in training, so a
+prior can only act as a regulariser. The `heldout` regime removes a fold of knockouts from
+training on **all five slides** and asks the model for them anyway:
+
+```bash
+python build_heldout_folds.py \
+    --unseen_holdout $CONCERT_DATA_DIR/benchmark_assets/holdout_coords/holdout_spac_unseen.json \
+    --eval_panel $CONCERT_DATA_DIR/spacseq/prepared/benchmark/eval_panel.json \
+    --n_folds 5 --require_prior $CONCERT_DATA_DIR/pert_embeddings/*.npz \
+    --out_dir $CONCERT_DATA_DIR/benchmark_assets/holdout_coords
+REGIMES=heldout N_FOLDS=5 bash submit_sweep.sh
+python compare_variants.py --root $CONCERT_WORKDIR/pert_emb --regime heldout
+```
+
+- The cross-slide panel's knockouts are split into stratified gene folds. Fold k's holdout is
+  the cross-slide holdout (same unassigned source patch) plus `heldout_perts`: run_concert_spac.py
+  drops every training cell with those labels, but keeps the labels in `pert_map.json` so
+  evaluation can request them.
+- Scoring is `evaluate.sh unseen` on the fold's units only (`EVAL_UNITS`): the same source cells
+  and measured target-slide knockout cells as the cross-slide task. The only difference from
+  cross-slide is that training never saw the knockout.
+- A held-out code is represented by `proj(prior)` alone: its `hybrid` residual is masked and
+  stays exactly 0 (`train_mask` in the sidecar).
+- `--require_prior` keeps only knockouts that every compared embedding covers; `compare_variants`
+  also restricts to the knockouts all variants have results for.
+- Read it against the `shuffle` / `random` controls. The `baseline` row is a floor, not a
+  competitor: a never-seen code in a free `nn.Embedding` is its random initial vector (moved
+  slightly by the regularisers that average over all codes).
