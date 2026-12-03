@@ -41,7 +41,8 @@ REGIME="${1:?usage: sbatch evaluate.sh <seen|unseen>}"
 CKPT_NAME=$([ "$REGIME" = "seen" ] && echo spacseq_within_niche || echo spacseq_cross_slide)
 MODEL="${MODEL:-${CONCERT_CHECKPOINT_ROOT}/${CKPT_NAME}/model.pt}"
 PREPARED="${SPAC_SEQ_PREPARED}"
-OUT="${OUTPUT_ROOT}/spac_seq_${REGIME}_eval"
+# EVAL_OUT=<dir> keeps the results of different variants apart (pert_embeddings/ sweep).
+OUT="${EVAL_OUT:-${OUTPUT_ROOT}/spac_seq_${REGIME}_eval}"
 
 [ -f "$MODEL" ] || { echo "[FATAL] checkpoint missing: $MODEL"; exit 1; }
 cd "${CODEBASE_ROOT}/benchmark_evaluation"
