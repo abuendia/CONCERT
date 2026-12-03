@@ -18,6 +18,7 @@ import torch
 from make_umap import (load_data, classify_perts, build_model, normalize, LOC_RANGE,
                        EXCLUDED_LABELS, UNASSIGNED_LABELS, CONTROL_LABELS)
 from run_concert_spac import load_h5ad_multi, build_attributes_spac
+from pert_embedding import kwargs_from_checkpoint as pert_emb_kwargs_from_checkpoint
 
 logging.basicConfig(level=logging.INFO,
                     format="[%(asctime)s] %(levelname)s - %(message)s", datefmt="%H:%M:%S")
@@ -217,6 +218,8 @@ def load_eval_context_multi(args):
     extra["use_action_correction"] = args.use_action_correction
     extra["ind_steps"] = args.inducing_point_steps
     _add_fpert_kwargs(extra, args)
+    # Pretrained perturbation embedding (no-op for baseline checkpoints: no sidecar).
+    extra.update(pert_emb_kwargs_from_checkpoint(args.model_file))
     model, device = build_model(adata, pos_batched, cell_atts, cutoff_t, n_batch,
                                 use_basal_encoder_only=args.use_basal_encoder_only, **extra)
     model.load_model(args.model_file, allow_cell_size_mismatch=True)
@@ -315,6 +318,8 @@ def load_eval_context(args):
     if getattr(args, "spatial_basal_only", False):
         extra["spatial_basal_only"] = True
     _add_fpert_kwargs(extra, args)
+    # Pretrained perturbation embedding (no-op for baseline checkpoints: no sidecar).
+    extra.update(pert_emb_kwargs_from_checkpoint(args.model_file))
     model, device = build_model(adata, pos_batched, cell_atts, cutoff_t, n_batch,
                                 use_basal_encoder_only=args.use_basal_encoder_only,
                                 **extra)

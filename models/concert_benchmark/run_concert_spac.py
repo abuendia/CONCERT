@@ -41,6 +41,7 @@ except Exception:  # pragma: no cover
     yaml = None
 
 from concert_spac import CONCERT
+import pert_embedding as pe_mod
 from preprocess import normalize, geneSelection
 
 
@@ -347,6 +348,17 @@ class RunConfig:
     pert_cells: str = "patch_jak2.txt"  # 1-based indices file
     target_cell_tissue: str = "tumor"   # only used for naming by default
     target_cell_perturbation: str = "Jak2"
+
+    # Perturbation identity from a pretrained gene/protein embedding (pert_embedding.py).
+    # pert_emb_file = symbol-keyed table from
+    # experiments/01_spac_seq_benchmark/pert_embeddings/build_pert_embedding_table.py.
+    # Empty = baseline free nn.Embedding per perturbation.
+    pert_emb_file: str = ""
+    pert_emb_mode: str = "frozen_proj"     # frozen_proj | hybrid (prior + zero-init free residual)
+    pert_emb_hidden: int = 256             # projection MLP hidden width (0 = single linear layer)
+    pert_emb_dropout: float = 0.1
+    pert_emb_missing: str = "learned"      # perts without a prior: learned free vector | zero
+    pert_emb_control: str = "none"         # none | random | shuffle (negative controls)
 
     # Weights & Biases
     wandb: bool = False
@@ -1264,6 +1276,22 @@ def run(cfg: RunConfig, rank: int = 0, world_size: int = 1) -> None:
     logging.info("Saved pert_map.json (%d perts incl basal slot) -> %s",
                  len(pert_map), outdir / "pert_map.json")
 
+    # Perturbation identity: pretrained gene/protein embedding (optional). At train time the
+    # symbol table is aligned to pert_map codes and written as a sidecar next to model.pt; any
+    # later stage reuses that sidecar so the rebuilt module matches the trained weights.
+    pert_emb_kwargs: dict = {}
+    _sidecar_ckpt = outdir / cfg.model_file
+    if cfg.stage.lower() != "train" and (outdir / pe_mod.SIDECAR_JSON).exists():
+        pert_emb_kwargs = pe_mod.kwargs_from_checkpoint(str(_sidecar_ckpt))
+    elif cfg.pert_emb_file:
+        _prior, _has_prior, _report = pe_mod.align_to_pert_map(
+            pert_map, cfg.pert_emb_file, control=cfg.pert_emb_control, seed=cfg.seed)
+        _module_cfg = dict(mode=cfg.pert_emb_mode, hidden=cfg.pert_emb_hidden,
+                           dropout=cfg.pert_emb_dropout, missing=cfg.pert_emb_missing)
+        if rank == 0:
+            pe_mod.save_sidecar(outdir, _prior, _has_prior, _module_cfg, _report)
+        pert_emb_kwargs = {"pert_embedding": dict(prior=_prior, has_prior=_has_prior, **_module_cfg)}
+
     # Save gene names if available (useful for downstream analysis)
     if gene_names is not None:
         np.savetxt(outdir / "hvg_gene_names.txt", gene_names, fmt="%s")
@@ -1546,6 +1574,7 @@ def run(cfg: RunConfig, rank: int = 0, world_size: int = 1) -> None:
         ls_prior_lambda=cfg.ls_prior_lambda,
         ls_prior_min=cfg.ls_prior_min,
         ls_prior_max=cfg.ls_prior_max,
+        **pert_emb_kwargs,
     )
     logging.info("Model initialized: %s | action_correction=%s | num_perts=%d",
                  model.__class__.__name__, cfg.use_action_correction, n_batch)
@@ -1889,6 +1918,14 @@ def parse_args() -> RunConfig:
     p.add_argument("--pert_cells")
     p.add_argument("--target_cell_tissue")
     p.add_argument("--target_cell_perturbation")
+    p.add_argument("--pert_emb_file", type=str,
+                   help="Symbol-keyed gene/protein embedding table (.npz) replacing the free "
+                        "perturbation embedding. Empty = baseline.")
+    p.add_argument("--pert_emb_mode", choices=["frozen_proj", "hybrid"])
+    p.add_argument("--pert_emb_hidden", type=int)
+    p.add_argument("--pert_emb_dropout", type=float)
+    p.add_argument("--pert_emb_missing", choices=["learned", "zero"])
+    p.add_argument("--pert_emb_control", choices=["none", "random", "shuffle"])
 
     # Perturbation Action Denoiser (PAD)
     p.add_argument("--use_pad", type=str2bool, help="Enable PAD (default True for spac)")

@@ -351,7 +351,9 @@ def main():
      perturb_raw, has_guide, is_real_KO, n_batch, perturb_idx) = load_data(args.data_file)
 
     # 2) Reconstruct model + load checkpoint
-    model, device = build_model(adata, pos_batched, cell_atts, cutoff_t, n_batch)
+    from pert_embedding import kwargs_from_checkpoint
+    model, device = build_model(adata, pos_batched, cell_atts, cutoff_t, n_batch,
+                                **kwargs_from_checkpoint(args.model_file))
     logging.info("Loading checkpoint: %s", args.model_file)
     model.load_model(args.model_file)
     model.eval()

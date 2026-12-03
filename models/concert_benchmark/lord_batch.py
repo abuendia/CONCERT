@@ -12,6 +12,7 @@ import torch.nn as nn
 from scvi.nn import FCLayers
 
 from VAE_utils import BasalEncoder
+from pert_embedding import PretrainedPertEmbedding
 
 
 # Utilities
@@ -79,6 +80,7 @@ class LordEncoder(nn.Module):
         expr_hidden_dims: Optional[List[int]] = None,
         expr_dropout: float = 0.1,
         n_labels_override: Optional[List[int]] = None,
+        pert_embedding: Optional[dict] = None,
     ):
         super().__init__()
         self.embedding_dim = embedding_dim
@@ -104,7 +106,17 @@ class LordEncoder(nn.Module):
         for i, attr in enumerate(attributes):
             if attributes_type[i] == "categorical":
                 n_emb = n_labels_override[i] if n_labels_override is not None else len(self.unique_labels[i])
-                self.s_encoder[attr] = nn.Embedding(n_emb, embedding_dim[i])
+                if attr == "perturbation" and pert_embedding is not None:
+                    # Perturbation identity from a fixed gene/protein embedding (pert_embedding.py)
+                    pe = dict(pert_embedding)
+                    prior, has_prior = pe.pop("prior"), pe.pop("has_prior")
+                    if len(prior) != n_emb:
+                        raise ValueError(f"pert_embedding prior has {len(prior)} rows, "
+                                         f"perturbation vocabulary has {n_emb}")
+                    self.s_encoder[attr] = PretrainedPertEmbedding(
+                        prior, has_prior, out_dim=embedding_dim[i], **pe)
+                else:
+                    self.s_encoder[attr] = nn.Embedding(n_emb, embedding_dim[i])
             elif attributes_type[i] == "ordinal":
                 self.s_encoder[attr] = FCLayers(
                     n_in=1,

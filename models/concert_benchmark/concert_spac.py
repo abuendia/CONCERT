@@ -673,6 +673,10 @@ class CONCERT(nn.Module):
         basal_coord_scale: float = 20.0,
         disentangle_radius: float = 0.0,
         basal_bayes: bool = False,
+        # Perturbation identity from a fixed gene/protein embedding instead of a free lookup:
+        # dict(prior=(n_pert,D), has_prior=(n_pert,), mode, hidden, dropout, missing).
+        # None = baseline nn.Embedding. See pert_embedding.py.
+        pert_embedding: Optional[dict] = None,
     ) -> None:
         super().__init__()
         torch.set_default_dtype(dtype)
@@ -992,6 +996,7 @@ class CONCERT(nn.Module):
                 int(np.asarray(cell_atts)[:, 0].max()) + 1 if np.asarray(cell_atts).size else 1,
                 n_batch,
             ],
+            pert_embedding=pert_embedding,
         )
         # Niche-FiLM head: transferable niche descriptor + per-pert sign-flip gamma
         self.use_niche_film = use_niche_film
